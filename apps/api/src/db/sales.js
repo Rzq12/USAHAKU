@@ -107,3 +107,18 @@ export async function markSaleVoid(q, businessId, saleId) {
     saleId,
   ]);
 }
+
+export async function updateSaleSettlement(q, businessId, saleId, sale) {
+  await q.query(
+    `UPDATE sales SET sale_date = $3, account_id = $4, subtotal = $5, discount = $6, total = $7
+     WHERE business_id = $1 AND id = $2`,
+    [businessId, saleId, sale.sale_date, sale.account_id, sale.subtotal, sale.discount, sale.total],
+  );
+}
+
+export async function updateSaleItemPrice(q, businessId, itemId, item) {
+  await q.query(
+    `UPDATE sale_items SET unit_price = $3, line_total = $4 WHERE business_id = $1 AND id = $2`,
+    [businessId, itemId, item.unit_price, item.line_total],
+  );
+}

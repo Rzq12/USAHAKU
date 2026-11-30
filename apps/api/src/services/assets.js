@@ -155,28 +155,31 @@ const assetFields = (asset) => ({
  * new figures, not posted entries. An unchanged category may since have been archived.
  */
 export async function updateAsset(actor, assetId, input) {
+  return withTx((client) => updateAssetWith(client, actor, assetId, input));
+}
+
+/** The update inside a caller's database transaction, so a purchase edit can drive it. */
+export async function updateAssetWith(client, actor, assetId, input) {
   const body = assetFields(input);
-  return withTx(async (client) => {
-    const before = await assets.getAsset(client, actor.business_id, assetId);
-    if (!before) throw notFound('Harta tidak ditemukan.');
-    const business = await getBusiness(client, actor.business_id);
-    assertPaymentFits(business, body);
-    if (body.expense_category_id !== before.expense_category_id) {
-      await requireAmortizationCategory(client, actor.business_id, body.expense_category_id);
-    }
-    await assets.updateAsset(client, actor.business_id, assetId, body);
-    await syncPurchase(client, actor, assetId, body, before);
-    await writeAudit(client, {
-      businessId: actor.business_id,
-      userId: actor.id,
-      action: 'update',
-      entityType: 'asset',
-      entityId: assetId,
-      detail: changedFields(before, body),
-    });
-    const asset = await assets.getAsset(client, actor.business_id, assetId);
-    return withSchedule(asset, todayJakarta(), business.opening_date);
+  const before = await assets.getAsset(client, actor.business_id, assetId);
+  if (!before) throw notFound('Harta tidak ditemukan.');
+  const business = await getBusiness(client, actor.business_id);
+  assertPaymentFits(business, body);
+  if (body.expense_category_id !== before.expense_category_id) {
+    await requireAmortizationCategory(client, actor.business_id, body.expense_category_id);
+  }
+  await assets.updateAsset(client, actor.business_id, assetId, body);
+  await syncPurchase(client, actor, assetId, body, before);
+  await writeAudit(client, {
+    businessId: actor.business_id,
+    userId: actor.id,
+    action: 'update',
+    entityType: 'asset',
+    entityId: assetId,
+    detail: changedFields(before, body),
   });
+  const asset = await assets.getAsset(client, actor.business_id, assetId);
+  return withSchedule(asset, todayJakarta(), business.opening_date);
 }
 
 export async function createAsset(actor, input) {
@@ -201,19 +204,22 @@ export async function createAsset(actor, input) {
 }
 
 export async function deleteAsset(actor, assetId) {
-  await withTx(async (client) => {
-    const asset = await assets.getAsset(client, actor.business_id, assetId);
-    if (!asset) throw notFound('Harta tidak ditemukan.');
-    await transactions.softDeleteBySource(client, actor.business_id, 'asset', assetId);
-    await assets.deleteAsset(client, actor.business_id, assetId);
-    await writeAudit(client, {
-      businessId: actor.business_id,
-      userId: actor.id,
-      action: 'delete',
-      entityType: 'asset',
-      entityId: assetId,
-      detail: { name: asset.name },
-    });
+  await withTx((client) => deleteAssetWith(client, actor, assetId));
+}
+
+/** Removes the asset and its purchase inside a caller's database transaction. */
+export async function deleteAssetWith(client, actor, assetId) {
+  const asset = await assets.getAsset(client, actor.business_id, assetId);
+  if (!asset) throw notFound('Harta tidak ditemukan.');
+  await transactions.softDeleteBySource(client, actor.business_id, 'asset', assetId);
+  await assets.deleteAsset(client, actor.business_id, assetId);
+  await writeAudit(client, {
+    businessId: actor.business_id,
+    userId: actor.id,
+    action: 'delete',
+    entityType: 'asset',
+    entityId: assetId,
+    detail: { name: asset.name },
   });
 }
 

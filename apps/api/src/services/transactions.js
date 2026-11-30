@@ -4,22 +4,61 @@ import path from 'node:path';
 import { pool, withTx } from '../db/pool.js';
 import * as transactions from '../db/transactions.js';
 import { getAccountBalance } from '../db/accounts.js';
+import { getAsset } from '../db/assets.js';
 import { changedFields, writeAudit } from '../db/audit.js';
 import { config } from '../config.js';
-import { conflict, fieldError, notFound, unprocessable } from '../lib/errors.js';
+import { AppError, conflict, fieldError, notFound, unprocessable } from '../lib/errors.js';
 import { requireActiveAccount } from './accounts.js';
+import { deleteAssetWith, updateAssetWith } from './assets.js';
 import { requireActiveCategory } from './categories.js';
+import { syncSaleSettlement, voidSaleWith } from './sales.js';
 
 const SAME_ACCOUNT = 'Akun asal dan tujuan harus berbeda.';
 const SYSTEM_SOURCE =
-  'Transaksi ini dibuat otomatis. Ubah nominal, akun, atau tanggalnya dari catatan asalnya.';
-const NO_DELETE_SOURCE = 'Transaksi ini dibuat dari penjualan atau pembayaran. Batalkan dari sana.';
-const ASSET_SOURCE =
-  'Transaksi ini adalah pembelian harta. Ubah atau hapus dari halaman Saldo Awal dan Harta.';
+  'Transaksi ini dibuat dari pembayaran piutang atau hutang. Nominal, akun, dan tanggalnya tidak bisa diubah.';
+const NO_DELETE_SOURCE =
+  'Transaksi ini dibuat dari pembayaran piutang atau hutang. Tidak bisa dihapus.';
+const ASSET_EXCLUDED = 'Pembelian harta tidak bisa dikecualikan dari laporan.';
 const FIXED_CATEGORY = 'Kategori transaksi otomatis ini tidak bisa diubah.';
 const NO_CONTACT = 'Kontak tidak bisa dipilih lagi.';
 /* Sales and stock purchases drive profit; their category decides how profit is counted. */
 const FIXED_CATEGORY_SOURCES = new Set(['sale', 'restock']);
+/* Old debt payments settle a debt that no longer has a screen; they stay as they are. */
+const LOCKED_SOURCES = new Set(['receivable_payment', 'payable_payment']);
+/* An asset's error names its own fields; the form shows them on the transaction's. */
+const ASSET_TO_TRANSACTION_FIELD = {
+  cost: 'amount',
+  acquired_on: 'occurred_on',
+  paid_from_account_id: 'account_id',
+  purchase_category_id: 'category_id',
+};
+
+async function syncAssetPurchase(client, actor, assetId, next) {
+  const asset = await getAsset(client, actor.business_id, assetId);
+  if (!asset) throw notFound('Harta tidak ditemukan.');
+  try {
+    await updateAssetWith(client, actor, assetId, {
+      kind: asset.kind,
+      group_name: asset.group_name,
+      name: asset.name,
+      useful_life_months: asset.useful_life_months,
+      expense_category_id: asset.expense_category_id,
+      cost: next.amount,
+      acquired_on: next.occurred_on,
+      paid_from_account_id: next.account_id,
+      purchase_category_id: next.category_id,
+    });
+  } catch (error) {
+    if (!(error instanceof AppError) || !error.fields) throw error;
+    const fields = Object.fromEntries(
+      Object.entries(error.fields).map(([key, message]) => [
+        ASSET_TO_TRANSACTION_FIELD[key] ?? key,
+        message,
+      ]),
+    );
+    throw new AppError(error.status, error.code, error.message, fields);
+  }
+}
 
 function normalizeTags(tags) {
   return [...new Set(tags.map((tag) => tag.trim().toLowerCase()).filter(Boolean))];
@@ -124,32 +163,36 @@ export async function updateTransaction(actor, transactionId, body) {
     };
 
     checkContact(next.contact_id, before);
-    // A purchase's amount, date, account, and category are the asset's: only its note and tags change here.
-    if (
-      before.source_type === 'asset' &&
-      (next.amount !== before.amount ||
-        next.account_id !== before.account_id ||
-        next.occurred_on !== before.occurred_on ||
-        next.category_id !== before.category_id ||
-        next.is_excluded !== before.is_excluded)
-    ) {
-      throw unprocessable(ASSET_SOURCE, 'SYSTEM_TRANSACTION');
-    }
-    if (before.source_type !== 'manual') {
+    if (before.source_type === 'manual') {
+      await validateLinks(client, actor.business_id, next, before);
+    } else if (before.source_type === 'asset') {
+      // The asset is the record: the edit goes through it, with the register's own checks.
+      if (next.is_excluded !== before.is_excluded) {
+        throw unprocessable(ASSET_EXCLUDED, 'SYSTEM_TRANSACTION');
+      }
+      await syncAssetPurchase(client, actor, before.source_id, next);
+    } else {
       const money = next.amount !== before.amount || next.account_id !== before.account_id;
-      if (money || next.occurred_on !== before.occurred_on) {
+      if (
+        LOCKED_SOURCES.has(before.source_type) &&
+        (money || next.occurred_on !== before.occurred_on)
+      ) {
         throw unprocessable(SYSTEM_SOURCE, 'SYSTEM_TRANSACTION');
       }
       const categoryChanged = next.category_id !== before.category_id;
       if (categoryChanged && FIXED_CATEGORY_SOURCES.has(before.source_type)) {
         throw unprocessable(FIXED_CATEGORY, 'SYSTEM_TRANSACTION');
       }
+      if (next.account_id !== before.account_id) {
+        await requireActiveAccount(client, actor.business_id, next.account_id);
+      }
       if (categoryChanged && before.type !== 'transfer') {
         if (!next.category_id) throw fieldError('category_id', 'Pilih kategori.');
         await requireActiveCategory(client, actor.business_id, next.category_id, before.type);
       }
-    } else {
-      await validateLinks(client, actor.business_id, next, before);
+      if (before.source_type === 'sale') {
+        await syncSaleSettlement(client, actor, before.source_id, next);
+      }
     }
 
     await transactions.updateTransaction(client, actor.business_id, transactionId, next);
@@ -176,10 +219,18 @@ export async function updateTransaction(actor, transactionId, body) {
 export async function deleteTransaction(actor, transactionId) {
   await withTx(async (client) => {
     const transaction = await requireVisible(client, actor, transactionId);
-    if (['sale', 'receivable_payment', 'payable_payment'].includes(transaction.source_type)) {
+    if (LOCKED_SOURCES.has(transaction.source_type)) {
       throw conflict(NO_DELETE_SOURCE, 'SYSTEM_TRANSACTION');
     }
-    if (transaction.source_type === 'asset') throw conflict(ASSET_SOURCE, 'SYSTEM_TRANSACTION');
+    // Revenue and the asset register are read from the record, so it goes with its money.
+    if (transaction.source_type === 'sale') {
+      await voidSaleWith(client, actor, transaction.source_id);
+      return;
+    }
+    if (transaction.source_type === 'asset') {
+      await deleteAssetWith(client, actor, transaction.source_id);
+      return;
+    }
     await transactions.softDeleteTransaction(client, actor.business_id, transactionId);
     await writeAudit(client, {
       businessId: actor.business_id,

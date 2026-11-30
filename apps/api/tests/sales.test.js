@@ -349,3 +349,90 @@ test('editing an old transaction keeps its contact', async () => {
   assert.equal(rows[0].contact_id, contactId);
   assert.equal(rows[0].note, 'catatan baru');
 });
+
+const saleIncome = async (business, saleId) =>
+  (await business.owner.get('/transactions')).body.items.find(
+    (item) => item.source_type === 'sale' && item.source_id === saleId,
+  );
+const editBody = (transaction, changes) => ({
+  amount: transaction.amount,
+  account_id: transaction.account_id,
+  category_id: transaction.category_id,
+  occurred_on: transaction.occurred_on,
+  note: transaction.note ?? '',
+  tags: [],
+  ...changes,
+});
+
+test("editing a sale's income carries amount, date, and account back to the sale", async () => {
+  const business = await newBusiness();
+  const sale = await paidSale(business, [{ description: 'Potong', qty: 1, unit_price: 20_000 }], {
+    sale_date: '2026-11-30',
+  });
+  const saleId = sale.body.sale.id;
+  const income = await saleIncome(business, saleId);
+
+  const saved = await business.owner.put(
+    `/transactions/${income.id}`,
+    editBody(income, { amount: 25_000, occurred_on: '2026-11-29', account_id: business.bank.id }),
+  );
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+
+  const after = (await business.owner.get(`/sales/${saleId}`)).body;
+  assert.equal(after.total, 25_000);
+  assert.equal(after.subtotal, 25_000);
+  assert.equal(after.items[0].unit_price, 25_000);
+  assert.equal(after.sale_date, '2026-11-29');
+  assert.equal(after.account_id, business.bank.id);
+  assert.equal(await balanceOf(business, 'Bank'), 25_000);
+  assert.equal(await balanceOf(business, 'Kas'), 0);
+  const pl = (await business.owner.get('/reports/profit-loss?from=2026-11-29&to=2026-11-29')).body;
+  assert.equal(pl.totals.revenue, 25_000);
+
+  const recategorized = await business.owner.put(
+    `/transactions/${income.id}`,
+    editBody(income, { amount: 25_000, category_id: business.category('Sewa').id }),
+  );
+  assert.equal(recategorized.status, 422, 'the sales category stays');
+});
+
+test('a sale of several lines takes a lower amount as discount and refuses a higher one', async () => {
+  const business = await newBusiness();
+  const sale = await paidSale(business, [
+    { description: 'Potong', qty: 1, unit_price: 20_000 },
+    { description: 'Cuci', qty: 1, unit_price: 10_000 },
+  ]);
+  const saleId = sale.body.sale.id;
+  const income = await saleIncome(business, saleId);
+
+  const lower = await business.owner.put(
+    `/transactions/${income.id}`,
+    editBody(income, { amount: 27_000 }),
+  );
+  assert.equal(lower.status, 200, JSON.stringify(lower.body));
+  const after = (await business.owner.get(`/sales/${saleId}`)).body;
+  assert.equal(after.discount, 3_000);
+  assert.equal(after.total, 27_000);
+
+  const higher = await business.owner.put(
+    `/transactions/${income.id}`,
+    editBody(income, { amount: 31_000 }),
+  );
+  assert.equal(higher.status, 400);
+  assert.ok(higher.body.error.fields.amount);
+});
+
+test("deleting a sale's income voids the sale and restores stock", async () => {
+  const business = await newBusiness();
+  const product = await addProduct(business);
+  const sale = await paidSale(business, [{ product_id: product.id, qty: 2, unit_price: 10_000 }]);
+  const saleId = sale.body.sale.id;
+  const income = await saleIncome(business, saleId);
+
+  const deleted = await business.owner.del(`/transactions/${income.id}`);
+  assert.equal(deleted.status, 204);
+  assert.equal((await business.owner.get(`/sales/${saleId}`)).body.status, 'void');
+  assert.equal(await stockOf(business, product.id), 10);
+  assert.equal(await balanceOf(business, 'Kas'), 0);
+  assert.equal((await business.owner.get(`/transactions/${income.id}`)).status, 404);
+});
