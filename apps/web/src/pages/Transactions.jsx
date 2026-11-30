@@ -36,6 +36,17 @@ function signed(transaction) {
   return `${sign}${rupiah(transaction.amount)}`;
 }
 
+/* Deleting a sale's income voids the sale; deleting an asset purchase removes the asset. */
+function deleteMessage(transaction) {
+  const base = `${signed(transaction)} pada ${formatDate(transaction.occurred_on)} keluar dari saldo dan laporan.`;
+  if (transaction.source_type === 'sale') {
+    return `${base} Penjualannya ikut dibatalkan dan stoknya dikembalikan.`;
+  }
+  if (transaction.source_type === 'asset')
+    return `${base} Hartanya ikut dihapus dari daftar harta.`;
+  return base;
+}
+
 function DetailDrawer({ transaction, onClose, onEdit, onDelete }) {
   const lines = transaction && [
     ['Tanggal', formatDate(transaction.occurred_on)],
@@ -53,8 +64,7 @@ function DetailDrawer({ transaction, onClose, onEdit, onDelete }) {
     ['Dicatat oleh', transaction.created_by_name ?? 'Sistem'],
   ];
   const removable =
-    transaction &&
-    !['sale', 'receivable_payment', 'payable_payment'].includes(transaction.source_type);
+    transaction && !['receivable_payment', 'payable_payment'].includes(transaction.source_type);
   return (
     <Drawer
       open={Boolean(transaction)}
@@ -303,11 +313,7 @@ export default function Transactions() {
         open={Boolean(deleting)}
         onClose={() => setDeleting(null)}
         title="Hapus transaksi ini?"
-        body={
-          deleting
-            ? `${signed(deleting)} pada ${formatDate(deleting.occurred_on)} keluar dari saldo dan laporan.`
-            : ''
-        }
+        body={deleting ? deleteMessage(deleting) : ''}
         confirmLabel="Hapus transaksi"
         onConfirm={async () => {
           await api.del(`/transactions/${deleting.id}`);

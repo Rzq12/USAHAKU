@@ -20,6 +20,13 @@ import {
 } from './ui.jsx';
 
 const TYPE_OPTIONS = Object.entries(TRANSACTION_TYPES).map(([value, label]) => ({ value, label }));
+const SOURCE_NOTES = {
+  sale: 'Dibuat dari penjualan. Perubahan nominal, tanggal, dan akun ikut mengubah penjualannya.',
+  restock: 'Dibuat dari stok masuk. Jumlah stok tidak ikut berubah.',
+  asset: 'Pembelian harta. Perubahan nominal, tanggal, akun, dan kategori ikut mengubah hartanya.',
+  receivable_payment: 'Dibuat dari pembayaran piutang. Nominal, akun, dan tanggalnya tetap.',
+  payable_payment: 'Dibuat dari pembayaran hutang. Nominal, akun, dan tanggalnya tetap.',
+};
 const PHOTO_FAILED = 'Foto gagal diunggah. Transaksi tetap tersimpan, coba unggah ulang.';
 
 function emptyForm(type) {
@@ -79,7 +86,10 @@ export function TransactionDrawer({ open, onClose, initialType = 'expense', tran
   const [suggestion, setSuggestion] = useState(null);
   const categoryTouched = useRef(false);
   const isEdit = Boolean(transaction);
-  const isSystem = isEdit && transaction.source_type !== 'manual';
+  // Old debt payments keep their amount, account, and date; other automatic records follow edits.
+  const isSystem =
+    isEdit && ['receivable_payment', 'payable_payment'].includes(transaction.source_type);
+  const sourceNote = isEdit ? SOURCE_NOTES[transaction.source_type] : null;
   // Sales and stock purchases drive profit; the API refuses a new category for them.
   const categoryLocked = isEdit && ['sale', 'restock'].includes(transaction.source_type);
 
@@ -232,11 +242,8 @@ export function TransactionDrawer({ open, onClose, initialType = 'expense', tran
             }}
           />
         )}
-        {isSystem && (
-          <p className="rounded-md bg-surface px-3 py-2 text-caption text-slate">
-            Transaksi ini dibuat otomatis. Nominal, akun, dan tanggalnya diubah dari catatan
-            asalnya.
-          </p>
+        {sourceNote && (
+          <p className="rounded-md bg-surface px-3 py-2 text-caption text-slate">{sourceNote}</p>
         )}
         <MoneyField
           label="Nominal"

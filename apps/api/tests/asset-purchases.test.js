@@ -79,7 +79,7 @@ test('a purchase pays from cash, depreciates monthly, and keeps the balance shee
   assert.equal(october.totals.operating_expenses, 0, 'nothing before the purchase month');
 });
 
-test('the purchase follows the asset and is only changed from the register', async () => {
+test('the purchase and the asset follow each other both ways', async () => {
   const business = await openedBusiness();
   const { owner } = business;
   const created = await owner.post('/assets', clipper(business));
@@ -98,10 +98,16 @@ test('the purchase follows the asset and is only changed from the register', asy
   };
   let response = await owner.put(`/transactions/${transactionId}`, body);
   assert.equal(response.status, 200, 'the note can change');
-  response = await owner.put(`/transactions/${transactionId}`, { ...body, amount: 1 });
-  assert.equal(response.status, 422);
-  response = await owner.del(`/transactions/${transactionId}`);
-  assert.equal(response.status, 409);
+  response = await owner.put(`/transactions/${transactionId}`, { ...body, amount: 600_000 });
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.equal((await owner.get(`/assets`)).body.items[0].cost, 600_000, 'the asset follows');
+  assert.equal((await owner.get(`/transactions/${transactionId}`)).body.note, 'Nota toko alat');
+  response = await owner.put(`/transactions/${transactionId}`, {
+    ...body,
+    occurred_on: '2026-09-01',
+  });
+  assert.equal(response.status, 400, 'a purchase cannot move before the opening date');
+  assert.ok(response.body.error.fields.account_id);
 
   response = await owner.put(`/assets/${created.body.id}`, clipper(business, { cost: 2_400_000 }));
   assert.equal(response.status, 200, JSON.stringify(response.body));
@@ -114,6 +120,11 @@ test('the purchase follows the asset and is only changed from the register', asy
   const balance = await november(business, 'balance-sheet');
   assert.equal(balance.totals.cash, 5_000_000);
   assert.equal(balance.totals.fixed_assets, 0);
+
+  const again = await owner.post('/assets', clipper(business));
+  response = await owner.del(`/transactions/${again.body.purchase_transaction_id}`);
+  assert.equal(response.status, 204);
+  assert.equal((await owner.get('/assets')).body.items.length, 0, 'the asset goes with it');
 });
 
 test('payment rules follow the opening date', async () => {

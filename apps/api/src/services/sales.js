@@ -5,9 +5,9 @@ import { lockProducts, listSaleMovements, writeStockMovement } from '../db/produ
 import { insertTransaction, softDeleteBySource } from '../db/transactions.js';
 import { getSystemCategory } from '../db/categories.js';
 import { setInvoiceStatusBySale } from '../db/invoices.js';
-import { writeAudit } from '../db/audit.js';
+import { changedFields, writeAudit } from '../db/audit.js';
 import { conflict, fieldError, notFound, unprocessable } from '../lib/errors.js';
-import { formatQty, lineAmount } from '../lib/money.js';
+import { formatQty, formatRupiah, lineAmount } from '../lib/money.js';
 import { MAX_AMOUNT } from '../lib/schemas.js';
 import { requireActiveAccount } from './accounts.js';
 
@@ -175,37 +175,88 @@ async function voidReceivable(client, businessId, saleId) {
 
 /** BR-005: reverses stock, the income transaction or receivable, and the invoice in one unit. */
 export async function voidSale(actor, saleId) {
-  return withTx(async (client) => {
-    const sale = await sales.lockSale(client, actor.business_id, saleId);
-    if (!sale) throw notFound('Penjualan tidak ditemukan.');
-    if (sale.status === 'void') throw conflict('Penjualan ini sudah dibatalkan.', 'ALREADY_VOID');
+  return withTx((client) => voidSaleWith(client, actor, saleId));
+}
 
-    const movements = await listSaleMovements(client, actor.business_id, saleId);
-    const productIds = [...new Set(movements.map((movement) => movement.product_id))];
-    await lockProducts(client, actor.business_id, productIds);
-    for (const movement of movements) {
-      await writeStockMovement(client, {
-        businessId: actor.business_id,
-        productId: movement.product_id,
-        type: 'void',
-        qty: -movement.qty,
-        refId: saleId,
-        userId: actor.id,
-      });
-    }
+/** The void inside a caller's database transaction, so deleting its income can drive it. */
+export async function voidSaleWith(client, actor, saleId) {
+  const sale = await sales.lockSale(client, actor.business_id, saleId);
+  if (!sale) throw notFound('Penjualan tidak ditemukan.');
+  if (sale.status === 'void') throw conflict('Penjualan ini sudah dibatalkan.', 'ALREADY_VOID');
 
-    await softDeleteBySource(client, actor.business_id, 'sale', saleId);
-    await voidReceivable(client, actor.business_id, saleId);
-    await setInvoiceStatusBySale(client, actor.business_id, saleId, 'void');
-    await sales.markSaleVoid(client, actor.business_id, saleId);
-    await writeAudit(client, {
+  const movements = await listSaleMovements(client, actor.business_id, saleId);
+  const productIds = [...new Set(movements.map((movement) => movement.product_id))];
+  await lockProducts(client, actor.business_id, productIds);
+  for (const movement of movements) {
+    await writeStockMovement(client, {
       businessId: actor.business_id,
+      productId: movement.product_id,
+      type: 'void',
+      qty: -movement.qty,
+      refId: saleId,
       userId: actor.id,
-      action: 'void',
-      entityType: 'sale',
-      entityId: saleId,
-      detail: { total: sale.total },
     });
-    return loadSale(client, actor, saleId);
+  }
+
+  await softDeleteBySource(client, actor.business_id, 'sale', saleId);
+  await voidReceivable(client, actor.business_id, saleId);
+  await setInvoiceStatusBySale(client, actor.business_id, saleId, 'void');
+  await sales.markSaleVoid(client, actor.business_id, saleId);
+  await writeAudit(client, {
+    businessId: actor.business_id,
+    userId: actor.id,
+    action: 'void',
+    entityType: 'sale',
+    entityId: saleId,
+    detail: { total: sale.total },
+  });
+  return loadSale(client, actor, saleId);
+}
+
+/*
+ * Revenue is read from the sale, so an edit of its income transaction is carried back to the
+ * sale. A one-line sale takes the new amount as its line price; a sale of several lines takes
+ * it as a discount, so it can only go down to what the lines are worth.
+ */
+export async function syncSaleSettlement(client, actor, saleId, next) {
+  const sale = await sales.lockSale(client, actor.business_id, saleId);
+  if (!sale) throw notFound('Penjualan tidak ditemukan.');
+  if (sale.status === 'void') throw conflict('Penjualan ini sudah dibatalkan.', 'ALREADY_VOID');
+
+  const totals = { subtotal: sale.subtotal, discount: sale.discount, total: sale.total };
+  if (next.amount !== sale.total) {
+    const items = await sales.listSaleItems(client, actor.business_id, saleId);
+    if (items.length === 1) {
+      const [item] = items;
+      const unitPrice = Math.round(next.amount / Number(item.qty));
+      await sales.updateSaleItemPrice(client, actor.business_id, item.id, {
+        unit_price: unitPrice,
+        line_total: next.amount,
+      });
+      Object.assign(totals, { subtotal: next.amount, discount: 0, total: next.amount });
+    } else if (next.amount <= sale.subtotal) {
+      Object.assign(totals, { discount: sale.subtotal - next.amount, total: next.amount });
+    } else {
+      throw fieldError(
+        'amount',
+        `Penjualan ini berisi beberapa barang senilai ${formatRupiah(sale.subtotal)}. Nominal tidak bisa melebihi itu.`,
+      );
+    }
+  }
+  await sales.updateSaleSettlement(client, actor.business_id, saleId, {
+    sale_date: next.occurred_on,
+    account_id: next.account_id,
+    ...totals,
+  });
+  await writeAudit(client, {
+    businessId: actor.business_id,
+    userId: actor.id,
+    action: 'update',
+    entityType: 'sale',
+    entityId: saleId,
+    detail: changedFields(
+      { sale_date: sale.sale_date, account_id: sale.account_id, total: sale.total },
+      { sale_date: next.occurred_on, account_id: next.account_id, total: totals.total },
+    ),
   });
 }
