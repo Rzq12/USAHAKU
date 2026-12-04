@@ -3,16 +3,25 @@ const ASSET_COLUMNS = `a.id, a.kind, a.group_name, a.name, a.acquired_on, a.cost
   c.pl_group AS expense_pl_group, parent.name AS expense_parent_name,
   p.id AS purchase_transaction_id, p.account_id AS paid_from_account_id,
   pa.name AS paid_from_account_name, p.category_id AS purchase_category_id,
-  pc.name AS purchase_category_name`;
+  pc.name AS purchase_category_name, a.disposed_on,
+  s.id AS sale_transaction_id, COALESCE(s.amount, 0) AS sale_amount,
+  s.account_id AS sale_account_id, sa.name AS sale_account_name,
+  s.category_id AS sale_category_id`;
 
-/* The purchase is the live expense transaction the asset made (source_type 'asset'). */
+/*
+ * The purchase is the live expense transaction the asset made (source_type 'asset'); the sale,
+ * when a disposed asset was sold, is the live income transaction (source_type 'asset_sale').
+ */
 const ASSET_FROM = `assets a
   JOIN categories c ON c.id = a.expense_category_id AND c.business_id = a.business_id
   LEFT JOIN categories parent ON parent.id = c.parent_id AND parent.business_id = c.business_id
   LEFT JOIN transactions p ON p.business_id = a.business_id AND p.source_type = 'asset'
     AND p.source_id = a.id AND p.deleted_at IS NULL
   LEFT JOIN accounts pa ON pa.id = p.account_id AND pa.business_id = p.business_id
-  LEFT JOIN categories pc ON pc.id = p.category_id AND pc.business_id = p.business_id`;
+  LEFT JOIN categories pc ON pc.id = p.category_id AND pc.business_id = p.business_id
+  LEFT JOIN transactions s ON s.business_id = a.business_id AND s.source_type = 'asset_sale'
+    AND s.source_id = a.id AND s.deleted_at IS NULL
+  LEFT JOIN accounts sa ON sa.id = s.account_id AND sa.business_id = s.business_id`;
 
 /** Assets owned on `asOf` (all of them when it is null), oldest first. */
 export async function listAssets(q, businessId, asOf = null) {
@@ -69,6 +78,15 @@ export async function updateAsset(q, businessId, assetId, asset) {
       asset.expense_category_id,
     ],
   );
+}
+
+/** Sets or clears (null) the day the asset left the business. */
+export async function setDisposal(q, businessId, assetId, disposedOn) {
+  await q.query('UPDATE assets SET disposed_on = $3 WHERE business_id = $1 AND id = $2', [
+    businessId,
+    assetId,
+    disposedOn,
+  ]);
 }
 
 export async function deleteAsset(q, businessId, assetId) {

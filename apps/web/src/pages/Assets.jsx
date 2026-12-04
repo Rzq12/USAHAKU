@@ -8,6 +8,7 @@ import { ConfirmDialog, Drawer } from '../components/Drawer.jsx';
 import { useToast } from '../components/Toast.jsx';
 import {
   CategoryOptions,
+  CheckField,
   EmptyState,
   FormError,
   Loaded,
@@ -30,6 +31,25 @@ const KINDS = {
 const monthlyShare = (cost, months) => (cost > 0 && months > 0 ? Math.round(cost / months) : 0);
 
 const lifeLabel = (months) => (months % 12 === 0 ? `${months / 12} tahun` : `${months} bulan`);
+
+/** The same calendar day `months` later, kept inside a shorter month. */
+function addMonths(date, months) {
+  const [year, month, day] = date.split('-').map(Number);
+  const index = year * 12 + month - 1 + months;
+  const nextYear = Math.floor(index / 12);
+  const nextMonth = (index % 12) + 1;
+  const lastDay = new Date(Date.UTC(nextYear, nextMonth, 0)).getUTCDate();
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${nextYear}-${pad(nextMonth)}-${pad(Math.min(day, lastDay))}`;
+}
+
+function addDays(date, days) {
+  const [year, month, day] = date.split('-').map(Number);
+  return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
+}
+
+/** Off the balance sheet on `asOf`: disposed on that day or before. */
+const isDisposed = (asset, asOf) => Boolean(asset.disposed_on) && asset.disposed_on <= asOf;
 
 /* ---------- Opening position ---------- */
 
@@ -180,6 +200,22 @@ function toForm(asset) {
 }
 
 /*
+ * Renewing rent is a new prepaid asset that starts the day the old one ends, for the same
+ * period. The price starts at the old price and can change: the monthly rent follows it.
+ */
+function renewalOf(asset) {
+  const suffix = ' (perpanjangan)';
+  return {
+    ...toForm(asset),
+    name: asset.name.endsWith(suffix) ? asset.name : `${asset.name}${suffix}`,
+    acquired_on: addMonths(asset.acquired_on, asset.useful_life_months),
+    paid: true,
+    paid_from_account_id: asset.paid_from_account_id ?? '',
+    purchase_category_id: asset.purchase_category_id ?? asset.expense_category_id,
+  };
+}
+
+/*
  * Same rule as the server: with an opening date, an asset acquired before it belongs to the
  * opening position and one acquired from it on is a purchase paid from an account. Without
  * an opening date the owner says which it is.
@@ -263,13 +299,15 @@ function PurchaseFields({ form, setForm, asset, fieldErrors }) {
   );
 }
 
-/** Adds an asset, or edits `asset` when one is given. */
-function AssetFormDrawer({ open, onClose, asset, groups, openingDate }) {
+/** Adds an asset, edits `asset` when one is given, or renews rent from `renewing`. */
+function AssetFormDrawer({ open, onClose, asset, renewing, groups, openingDate }) {
   const categories = useCategories();
   const [form, setForm] = useState(EMPTY_ASSET);
   useEffect(() => {
-    if (open) setForm(asset ? toForm(asset) : EMPTY_ASSET);
-  }, [open, asset]);
+    if (!open) return;
+    if (asset) setForm(toForm(asset));
+    else setForm(renewing ? renewalOf(renewing) : EMPTY_ASSET);
+  }, [open, asset, renewing]);
   const months = Number(form.life) * (form.lifeUnit === 'years' ? 12 : 1);
   // Amortization lands in profit and loss, so only operating expense categories qualify.
   // An edited asset keeps its current category in the list even if it was archived since.
@@ -304,7 +342,7 @@ function AssetFormDrawer({ open, onClose, asset, groups, openingDate }) {
     return asset ? api.put(`/assets/${asset.id}`, payload) : api.post('/assets', payload);
   }, [form, months, asset, openingDate]);
   const { submit, pending, fieldErrors, formError } = useSubmit(action, {
-    success: asset ? 'Harta disimpan.' : 'Harta ditambahkan.',
+    success: asset ? 'Harta disimpan.' : renewing ? 'Sewa diperpanjang.' : 'Harta ditambahkan.',
     onDone: () => {
       notifyChanged();
       onClose();
@@ -316,14 +354,22 @@ function AssetFormDrawer({ open, onClose, asset, groups, openingDate }) {
     <Drawer
       open={open}
       onClose={onClose}
-      title={asset ? 'Ubah harta' : 'Tambah harta'}
+      title={asset ? 'Ubah harta' : renewing ? 'Perpanjang sewa' : 'Tambah harta'}
       footer={
         <button type="button" className="btn-primary" disabled={pending} onClick={() => submit()}>
-          {pending ? 'Menyimpan...' : 'Simpan harta'}
+          {pending ? 'Menyimpan...' : renewing ? 'Simpan perpanjangan' : 'Simpan harta'}
         </button>
       }
     >
       <div className="space-y-4">
+        {renewing && (
+          <p className="rounded-md bg-tint-sky px-4 py-3 text-body-sm text-charcoal">
+            Sewa lama habis{' '}
+            {formatDate(addDays(addMonths(renewing.acquired_on, renewing.useful_life_months), -1))}.
+            Isi harga sewa yang dibayar sekarang: {renewing.group_name} bertambah sebesar itu, dan
+            beban sewa per bulan mengikuti harga baru.
+          </p>
+        )}
         <SelectField
           label="Jenis"
           value={form.kind}
@@ -444,7 +490,169 @@ function AssetFormDrawer({ open, onClose, asset, groups, openingDate }) {
   );
 }
 
-function AssetDrawer({ asset, onClose, onEdit, onDelete }) {
+/*
+ * Equipment that broke, got lost, or was sold before its useful life ended. Depreciation stops
+ * from the disposal month; the book value left, less a sale price, is that month's loss.
+ */
+function DisposalDrawer({ asset, onClose }) {
+  const accounts = useAccounts();
+  const categories = useCategories();
+  const [form, setForm] = useState({
+    disposed_on: '',
+    sold: false,
+    sale_amount: null,
+    sale_account_id: '',
+    sale_category_id: '',
+  });
+  useEffect(() => {
+    if (!asset) return;
+    setForm({
+      disposed_on: asset.disposed_on ?? todayJakarta(),
+      sold: asset.sale_amount > 0,
+      sale_amount: asset.sale_amount > 0 ? asset.sale_amount : null,
+      sale_account_id: asset.sale_account_id ?? '',
+      sale_category_id: asset.sale_category_id ?? '',
+    });
+  }, [asset]);
+  const accountItems = useMemo(
+    () =>
+      (accounts.data?.items ?? []).filter(
+        (account) => account.id === asset?.sale_account_id || !account.is_archived,
+      ),
+    [accounts.data, asset],
+  );
+  // A sale is an investing receipt: it shows in cash flow, never as revenue.
+  const saleCategories = useMemo(
+    () =>
+      categories.data && {
+        items: categories.data.items.filter(
+          (category) =>
+            category.id === asset?.sale_category_id ||
+            (category.type === 'income' &&
+              !category.is_archived &&
+              category.cash_activity === 'investing'),
+        ),
+      },
+    [categories.data, asset],
+  );
+  useEffect(() => {
+    if (!form.sold) return;
+    const updates = {};
+    if (!form.sale_account_id && accountItems[0]) updates.sale_account_id = accountItems[0].id;
+    if (!form.sale_category_id && saleCategories?.items.length) {
+      const preferred =
+        saleCategories.items.find((category) => /penjualan/i.test(category.name)) ??
+        saleCategories.items[0];
+      updates.sale_category_id = preferred.id;
+    }
+    if (Object.keys(updates).length > 0) setForm((current) => ({ ...current, ...updates }));
+  }, [form.sold, form.sale_account_id, form.sale_category_id, accountItems, saleCategories]);
+
+  const action = useCallback(
+    () =>
+      api.put(`/assets/${asset.id}/disposal`, {
+        disposed_on: form.disposed_on,
+        sale_amount: form.sold ? form.sale_amount : 0,
+        sale_account_id: form.sold ? form.sale_account_id || null : null,
+        sale_category_id: form.sold ? form.sale_category_id || null : null,
+      }),
+    [asset, form],
+  );
+  const { submit, pending, fieldErrors, formError } = useSubmit(action, {
+    success: 'Pemakaian harta dihentikan.',
+    onDone: () => {
+      notifyChanged();
+      onClose();
+    },
+  });
+  return (
+    <Drawer
+      open={Boolean(asset)}
+      onClose={onClose}
+      title={asset ? `Hentikan pemakaian ${asset.name}` : ''}
+      footer={
+        <button type="button" className="btn-primary" disabled={pending} onClick={() => submit()}>
+          {pending ? 'Menyimpan...' : 'Simpan pelepasan'}
+        </button>
+      }
+    >
+      <div className="space-y-4">
+        <p className="text-body-sm text-charcoal">
+          Untuk peralatan yang rusak, hilang, atau dijual sebelum umurnya habis. Peralatan keluar
+          dari neraca dan berhenti disusutkan mulai bulan pelepasan. Sisa nilai bukunya dicatat
+          sebagai kerugian di bulan itu, dikurangi harga jual bila dijual.
+        </p>
+        <TextField
+          label="Tanggal pelepasan"
+          type="date"
+          value={form.disposed_on}
+          onChange={(e) => setForm({ ...form, disposed_on: e.target.value })}
+          error={fieldErrors.disposed_on}
+        />
+        <CheckField
+          label="Peralatan ini dijual"
+          hint="Kosongkan bila rusak atau dibuang tanpa uang masuk."
+          checked={form.sold}
+          onChange={(e) => setForm({ ...form, sold: e.target.checked })}
+        />
+        {form.sold && (
+          <>
+            <MoneyField
+              label="Harga jual"
+              value={form.sale_amount}
+              onChange={(sale_amount) => setForm({ ...form, sale_amount })}
+              error={fieldErrors.sale_amount}
+            />
+            <SelectField
+              label="Uang diterima di akun"
+              value={form.sale_account_id}
+              onChange={(e) => setForm({ ...form, sale_account_id: e.target.value })}
+              error={fieldErrors.sale_account_id}
+            >
+              <option value="">Pilih akun</option>
+              {accountItems.map((account) => (
+                <option key={account.id} value={account.id}>
+                  {account.name}
+                </option>
+              ))}
+            </SelectField>
+            <SelectField
+              label="Kategori pemasukan"
+              hint="Muncul di arus kas investasi, bukan sebagai pendapatan penjualan."
+              value={form.sale_category_id}
+              onChange={(e) => setForm({ ...form, sale_category_id: e.target.value })}
+              error={fieldErrors.sale_category_id}
+            >
+              <CategoryOptions categories={saleCategories} type="income" />
+            </SelectField>
+          </>
+        )}
+        <FormError message={formError} />
+      </div>
+    </Drawer>
+  );
+}
+
+function disposalFacts(asset) {
+  const { disposal } = asset;
+  if (!disposal) return [];
+  return [
+    ['Dilepas pada', formatDate(asset.disposed_on)],
+    ['Nilai buku saat dilepas', rupiah(disposal.book_value)],
+    ...(disposal.proceeds > 0
+      ? [
+          ['Harga jual', rupiah(disposal.proceeds)],
+          ['Diterima di', asset.sale_account_name],
+        ]
+      : []),
+    [
+      disposal.loss >= 0 ? 'Kerugian pelepasan' : 'Keuntungan pelepasan',
+      rupiah(Math.abs(disposal.loss)),
+    ],
+  ];
+}
+
+function AssetDrawer({ asset, onClose, onEdit, onDelete, onRenew, onDispose, onCancelDisposal }) {
   const facts = asset
     ? [
         ['Jenis', KINDS[asset.kind].label],
@@ -465,8 +673,10 @@ function AssetDrawer({ asset, onClose, onEdit, onDelete }) {
           : [['Asal', 'Saldo awal']]),
         ['Akumulasi', rupiah(asset.accumulated)],
         ['Nilai buku', rupiah(asset.book_value)],
+        ...disposalFacts(asset),
       ]
     : [];
+  const isFixed = asset?.kind === 'fixed';
   return (
     <Drawer
       open={Boolean(asset)}
@@ -477,6 +687,21 @@ function AssetDrawer({ asset, onClose, onEdit, onDelete }) {
           <button type="button" className="btn-ghost mr-auto text-danger-deep" onClick={onDelete}>
             Hapus harta
           </button>
+          {asset?.kind === 'prepaid' && (
+            <button type="button" className="btn-secondary" onClick={onRenew}>
+              Perpanjang sewa
+            </button>
+          )}
+          {isFixed && asset.disposed_on && (
+            <button type="button" className="btn-ghost" onClick={onCancelDisposal}>
+              Batalkan pelepasan
+            </button>
+          )}
+          {isFixed && (
+            <button type="button" className="btn-secondary" onClick={onDispose}>
+              {asset.disposed_on ? 'Ubah pelepasan' : 'Hentikan pemakaian'}
+            </button>
+          )}
           <button type="button" className="btn-primary" onClick={onEdit}>
             Ubah harta
           </button>
@@ -495,7 +720,7 @@ function AssetDrawer({ asset, onClose, onEdit, onDelete }) {
   );
 }
 
-function groupAssets(items) {
+function groupAssets(items, asOf) {
   const groups = new Map();
   for (const item of items) {
     const key = `${item.kind}:${item.group_name}`;
@@ -504,16 +729,20 @@ function groupAssets(items) {
     groups.get(key).items.push(item);
   }
   const sum = (rows, field) => rows.reduce((total, row) => total + row[field], 0);
+  // Disposed assets and ones not acquired yet (a renewal paid ahead) stay listed, so they can
+  // be found, but are off the totals for this date.
+  const owned = (group) =>
+    group.items.filter((item) => item.acquired_on <= asOf && !isDisposed(item, asOf));
   return [...groups.values()].map((group) => ({
     ...group,
-    cost: sum(group.items, 'cost'),
-    accumulated: sum(group.items, 'accumulated'),
-    book_value: sum(group.items, 'book_value'),
+    cost: sum(owned(group), 'cost'),
+    accumulated: sum(owned(group), 'accumulated'),
+    book_value: sum(owned(group), 'book_value'),
     month_amortization: sum(group.items, 'month_amortization'),
   }));
 }
 
-function AssetGroup({ group, onOpen }) {
+function AssetGroup({ group, asOf, onOpen }) {
   const isFixed = group.kind === 'fixed';
   return (
     <section aria-label={group.name} className="mb-6">
@@ -528,7 +757,13 @@ function AssetGroup({ group, onOpen }) {
           <Row
             key={asset.id}
             title={asset.name}
-            subtitle={`${formatDate(asset.acquired_on)} · ${lifeLabel(asset.useful_life_months)} · ${rupiah(asset.monthly_share)}/bulan`}
+            subtitle={
+              isDisposed(asset, asOf)
+                ? `Dilepas ${formatDate(asset.disposed_on)} · tidak lagi disusutkan`
+                : asset.acquired_on > asOf
+                  ? `Mulai ${formatDate(asset.acquired_on)} · ${lifeLabel(asset.useful_life_months)} · ${rupiah(asset.monthly_share)}/bulan`
+                  : `${formatDate(asset.acquired_on)} · ${lifeLabel(asset.useful_life_months)} · ${rupiah(asset.monthly_share)}/bulan`
+            }
             right={rupiah(asset.book_value)}
             rightSub={`dari ${rupiah(asset.cost)}`}
             onClick={() => onOpen(asset)}
@@ -559,11 +794,12 @@ export default function Assets() {
   const business = useFetch('/business');
   const assets = useFetch(`/assets${query({ as_of: asOf })}`);
   const [editingOpening, setEditingOpening] = useState(false);
-  // { asset: null } adds, { asset } edits, null is closed.
+  // { asset: null } adds, { asset } edits, { renewing } renews rent, null is closed.
   const [formFor, setFormFor] = useState(null);
   const [selected, setSelected] = useState(null);
   const [confirming, setConfirming] = useState(null);
-  const groups = useMemo(() => groupAssets(assets.data?.items ?? []), [assets.data]);
+  const [disposing, setDisposing] = useState(null);
+  const groups = useMemo(() => groupAssets(assets.data?.items ?? [], asOf), [assets.data, asOf]);
   const groupNames = [...new Set(groups.map((group) => group.name))];
 
   return (
@@ -600,7 +836,9 @@ export default function Assets() {
               body="Tambah peralatan atau biaya yang dibayar dimuka, misalnya sewa setahun."
             />
           ) : (
-            groups.map((group) => <AssetGroup key={group.key} group={group} onOpen={setSelected} />)
+            groups.map((group) => (
+              <AssetGroup key={group.key} group={group} asOf={asOf} onOpen={setSelected} />
+            ))
           )
         }
       </Loaded>
@@ -615,6 +853,7 @@ export default function Assets() {
       <AssetFormDrawer
         open={Boolean(formFor)}
         asset={formFor?.asset ?? null}
+        renewing={formFor?.renewing ?? null}
         onClose={() => setFormFor(null)}
         groups={groupNames}
         openingDate={business.data?.opening_date}
@@ -630,7 +869,22 @@ export default function Assets() {
           setConfirming(selected);
           setSelected(null);
         }}
+        onRenew={() => {
+          setFormFor({ asset: null, renewing: selected });
+          setSelected(null);
+        }}
+        onDispose={() => {
+          setDisposing(selected);
+          setSelected(null);
+        }}
+        onCancelDisposal={async () => {
+          await api.del(`/assets/${selected.id}/disposal`);
+          toast.show('Pelepasan dibatalkan. Harta kembali disusutkan.');
+          setSelected(null);
+          notifyChanged();
+        }}
       />
+      <DisposalDrawer asset={disposing} onClose={() => setDisposing(null)} />
       <ConfirmDialog
         open={Boolean(confirming)}
         onClose={() => setConfirming(null)}

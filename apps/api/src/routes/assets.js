@@ -1,7 +1,14 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { handle } from '../lib/http.js';
-import { amount, dateString, EARLIEST_ENTRY_DATE, parse, uuid } from '../lib/schemas.js';
+import {
+  amount,
+  dateString,
+  EARLIEST_ENTRY_DATE,
+  nonNegativeAmount,
+  parse,
+  uuid,
+} from '../lib/schemas.js';
 import * as assets from '../services/assets.js';
 
 export const assetsRouter = Router();
@@ -26,6 +33,13 @@ const assetSchema = z.object({
   purchase_category_id: uuid.nullable().default(null),
 });
 const listQuery = z.object({ as_of: dateString.optional() });
+const disposalSchema = z.object({
+  disposed_on: dateString,
+  // Zero when the asset broke or was thrown away; the price and where it went when sold.
+  sale_amount: nonNegativeAmount.default(0),
+  sale_account_id: uuid.nullable().default(null),
+  sale_category_id: uuid.nullable().default(null),
+});
 
 assetsRouter.get(
   '/',
@@ -46,6 +60,24 @@ assetsRouter.put(
     res.json(
       await assets.updateAsset(req.user, parse(uuid, req.params.id), parse(assetSchema, req.body)),
     ),
+  ),
+);
+assetsRouter.put(
+  '/:id/disposal',
+  handle(async (req, res) =>
+    res.json(
+      await assets.disposeAsset(
+        req.user,
+        parse(uuid, req.params.id),
+        parse(disposalSchema, req.body),
+      ),
+    ),
+  ),
+);
+assetsRouter.delete(
+  '/:id/disposal',
+  handle(async (req, res) =>
+    res.json(await assets.cancelDisposal(req.user, parse(uuid, req.params.id))),
   ),
 );
 assetsRouter.delete(

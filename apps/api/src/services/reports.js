@@ -3,7 +3,13 @@ import { pool } from '../db/pool.js';
 import * as reports from '../db/reports.js';
 import { listAssets } from '../db/assets.js';
 import { getBusiness } from '../db/business.js';
-import { accumulatedAmortization, amortizationBetween, bookValue } from '../lib/amortization.js';
+import {
+  accumulatedAmortization,
+  amortizationBetween,
+  bookValue,
+  disposalLossBetween,
+  isDisposed,
+} from '../lib/amortization.js';
 import { addDays, daysBetween } from '../lib/dates.js';
 import { formatDateLong, formatPrintedAt } from '../lib/format.js';
 import { toCsv } from '../lib/csv.js';
@@ -17,43 +23,67 @@ const periodLabel = (from, to) =>
 const ACCRUAL_BASIS = 'Basis akrual, dalam Rupiah';
 const LABEL_AMOUNT_COLUMNS = [text('label', 'Keterangan'), money('amount', 'Jumlah')];
 
+const DISPOSAL_LOSS = {
+  category_id: 'asset-disposal-loss',
+  name: 'Kerugian Pelepasan Harta',
+  pl_group: 'other_expense',
+  parent_name: null,
+};
+
 /*
  * Depreciation and amortization of the asset register are expenses without cash: they are
  * computed for the range and added to their expense category, next to the cash expenses.
+ * A disposal gives up the book value left, less any sale proceeds: a loss is an other
+ * expense of the disposal month, a gain (proceeds above book value) is other income.
  */
-function withAmortization(expenses, assets, from, to, openingDate) {
+function withRegister(expenses, assets, from, to, openingDate) {
   const byCategory = new Map(expenses.map((row) => [row.category_id, { ...row }]));
+  const add = (base, amount) => {
+    const row = byCategory.get(base.category_id) ?? { ...base, amount: 0 };
+    row.amount += amount;
+    byCategory.set(base.category_id, row);
+  };
+  let disposalGain = 0;
   for (const asset of assets) {
     const amount = amortizationBetween(asset, from, to, openingDate);
-    if (amount === 0) continue;
-    const row = byCategory.get(asset.expense_category_id) ?? {
-      category_id: asset.expense_category_id,
-      name: asset.expense_category_name,
-      pl_group: asset.expense_pl_group,
-      parent_name: asset.expense_parent_name,
-      amount: 0,
-    };
-    row.amount += amount;
-    byCategory.set(asset.expense_category_id, row);
+    if (amount !== 0) {
+      add(
+        {
+          category_id: asset.expense_category_id,
+          name: asset.expense_category_name,
+          pl_group: asset.expense_pl_group,
+          parent_name: asset.expense_parent_name,
+        },
+        amount,
+      );
+    }
+    const loss = disposalLossBetween(asset, from, to, openingDate);
+    if (loss > 0) add(DISPOSAL_LOSS, loss);
+    if (loss < 0) disposalGain -= loss;
   }
-  return [...byCategory.values()].sort((a, b) => b.amount - a.amount);
+  return {
+    expenses: [...byCategory.values()].sort((a, b) => b.amount - a.amount),
+    disposalGain,
+  };
 }
 
-async function recognizedExpenses(businessId, from, to) {
+async function recognizedFigures(businessId, from, to) {
   const [cashExpenses, assets, business] = await Promise.all([
     reports.expensesByCategory(pool, businessId, from, to),
     listAssets(pool, businessId, to),
     getBusiness(pool, businessId),
   ]);
-  return withAmortization(cashExpenses, assets, from, to, business.opening_date);
+  return withRegister(cashExpenses, assets, from, to, business.opening_date);
 }
 
 async function profitLossFigures(businessId, from, to) {
-  const [sales, other, expenses] = await Promise.all([
+  const [sales, other, register] = await Promise.all([
     reports.salesTotals(pool, businessId, from, to),
     reports.otherIncome(pool, businessId, from, to),
-    recognizedExpenses(businessId, from, to),
+    recognizedFigures(businessId, from, to),
   ]);
+  const { expenses, disposalGain } = register;
+  const otherIncome = other.amount + disposalGain;
   const operating = expenses.filter((row) => row.pl_group === 'operating_expense');
   const otherExpense = expenses.filter((row) => row.pl_group === 'other_expense');
   const sum = (rows) => rows.reduce((total, row) => total + row.amount, 0);
@@ -68,11 +98,12 @@ async function profitLossFigures(businessId, from, to) {
     operating,
     operating_total: operatingTotal,
     operating_profit: operatingProfit,
-    other_income: other.amount,
+    other_income: otherIncome,
     other_expense: otherExpense,
     other_expense_total: otherExpenseTotal,
-    net_profit: operatingProfit + other.amount - otherExpenseTotal,
-    has_data: sales.sale_count > 0 || expenses.length > 0 || other.line_count > 0,
+    net_profit: operatingProfit + otherIncome - otherExpenseTotal,
+    has_data:
+      sales.sale_count > 0 || expenses.length > 0 || other.line_count > 0 || disposalGain > 0,
   };
 }
 
@@ -428,7 +459,7 @@ async function salesByProduct(businessId, { from, to }) {
 }
 
 async function expenseByCategory(businessId, { from, to }) {
-  const expenses = await recognizedExpenses(businessId, from, to);
+  const { expenses } = await recognizedFigures(businessId, from, to);
   const counted = expenses.filter((row) => row.pl_group !== 'inventory');
   const total = counted.reduce((sum, row) => sum + row.amount, 0);
   return {
@@ -501,8 +532,10 @@ function sumByGroup(assets, value) {
  * purchased asset is not part of it: the cash that paid for it already left an account.
  */
 function registerTotals(assets, asOf, openingDate) {
-  const prepaid = assets.filter((asset) => asset.kind === 'prepaid');
-  const fixed = assets.filter((asset) => asset.kind === 'fixed');
+  // A disposed asset has left the balance sheet; it still belongs to the opening position.
+  const owned = assets.filter((asset) => !isDisposed(asset, asOf));
+  const prepaid = owned.filter((asset) => asset.kind === 'prepaid');
+  const fixed = owned.filter((asset) => asset.kind === 'fixed');
   const sum = (rows) => rows.reduce((total, row) => total + row.amount, 0);
   const prepaidGroups = sumByGroup(prepaid, (asset) => bookValue(asset, asOf, openingDate));
   const fixedGroups = sumByGroup(fixed, (asset) => asset.cost);
