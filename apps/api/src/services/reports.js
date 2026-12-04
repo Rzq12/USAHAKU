@@ -467,6 +467,7 @@ async function expenseByCategory(businessId, { from, to }) {
  */
 const LOAN_NAME = /pinjam|angsuran/i;
 const EARLIEST_DATE = '1900-01-01';
+const monthStart = (date) => `${date.slice(0, 8)}01`;
 
 function nonOperatingTotals(rows) {
   const sum = (filter) => rows.filter(filter).reduce((total, row) => total + row.amount, 0);
@@ -528,10 +529,10 @@ function registerTotals(assets, asOf, openingDate) {
   };
 }
 
-function balanceSheetNotes(totals, year, hasFinancing, context) {
+function balanceSheetNotes(totals, periodStart, hasFinancing, context) {
   const notes = [
     'Persediaan dinilai dengan harga modal produk saat ini.',
-    `Laba Tahun Berjalan dihitung sejak 1 Januari ${year}. Laba sebelum tanggal itu masuk Laba Ditahan.`,
+    `Buku ditutup tiap bulan seperti Zahir: Laba Tahun Berjalan adalah laba sejak ${formatDateLong(periodStart)}, laba sebelum tanggal itu masuk Laba Ditahan.`,
   ];
   if (context.purchasedFixedAssets !== 0) {
     notes.push(
@@ -612,16 +613,17 @@ function balanceSheetSections(accounts, totals, register, capitalLabel) {
 }
 
 /*
- * Position on one date (`to`). Profit splits at 1 January of that date's year, like Zahir.
- * With an opening capital, the opening position splits into that capital and opening
+ * Position on one date (`to`). Profit splits at the first day of that date's month, because
+ * Zahir closes the books monthly: earlier months sit in Laba Ditahan, and Laba Tahun Berjalan
+ * (totals.current_year_profit, name kept for the API) is the month's profit. With an opening capital, the opening position splits into that capital and opening
  * retained earnings, which are derived (opening assets minus capital), never typed in.
  */
 async function balanceSheet(businessId, { to }) {
-  const year = Number(to.slice(0, 4));
+  const periodStart = monthStart(to);
   const [figures, retained, currentYear, assets, business] = await Promise.all([
     reports.balanceSheetFigures(pool, businessId, to),
-    profitLossFigures(businessId, EARLIEST_DATE, `${year - 1}-12-31`),
-    profitLossFigures(businessId, `${year}-01-01`, to),
+    profitLossFigures(businessId, EARLIEST_DATE, addDays(periodStart, -1)),
+    profitLossFigures(businessId, periodStart, to),
     listAssets(pool, businessId, to),
     getBusiness(pool, businessId),
   ]);
@@ -682,7 +684,7 @@ async function balanceSheet(businessId, { to }) {
       register,
       hasOpeningCapital ? business.capital_name || 'Modal Pemilik' : 'Modal Awal',
     ),
-    notes: balanceSheetNotes(totals, year, other.has_financing, {
+    notes: balanceSheetNotes(totals, periodStart, other.has_financing, {
       purchasedFixedAssets: other.fixed_assets,
       hasRegister: assets.length > 0,
       openingDate: business.opening_date,
@@ -891,9 +893,9 @@ export async function exportFinancialStatements(actor, { from, to, format }) {
     STATEMENTS.map((statement) => runReport(actor, statement.name, { from, to })),
   );
   const [balance] = tables;
-  if (from !== `${to.slice(0, 4)}-01-01`) {
+  if (from !== monthStart(to)) {
     balance.notes.push(
-      `Periode laporan ini dimulai ${formatDateLong(from)}, jadi Laba Tahun Berjalan di neraca (sejak 1 Januari) bisa berbeda dengan laba bersih di laporan laba rugi.`,
+      `Periode laporan ini dimulai ${formatDateLong(from)}, jadi Laba Tahun Berjalan di neraca (sejak ${formatDateLong(monthStart(to))}) bisa berbeda dengan laba bersih di laporan laba rugi.`,
     );
   }
   const meta = exportMeta(actor);

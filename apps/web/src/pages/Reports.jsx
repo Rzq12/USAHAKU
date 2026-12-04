@@ -138,8 +138,8 @@ export default function Reports() {
   const isBalanceSheet = report === 'balance-sheet';
 
   const range = useMemo(() => {
-    // A balance sheet is one date; its profit splits at 1 January of that year.
-    if (isBalanceSheet) return { from: `${asOf.slice(0, 4)}-01-01`, to: asOf };
+    // A balance sheet is one date; its profit splits at the first day of that month.
+    if (isBalanceSheet) return { from: `${asOf.slice(0, 8)}01`, to: asOf };
     return preset === 'custom' ? custom : presetRange(preset, business.period_start_day);
   }, [isBalanceSheet, asOf, preset, custom, business.period_start_day]);
   const params = {
@@ -228,8 +228,7 @@ export default function Reports() {
           <h2 className="text-h5">Laporan keuangan lengkap</h2>
           <p className="num text-body-sm text-slate">
             Neraca per {formatDate(range.to)}, Laba Rugi, Perubahan Ekuitas, dan Arus Kas{' '}
-            {formatDate(range.from)} s.d.{' '}
-            {formatDate(range.to)}, dalam satu file.
+            {formatDate(range.from)} s.d. {formatDate(range.to)}, dalam satu file.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">

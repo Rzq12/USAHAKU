@@ -21,12 +21,11 @@ after(stopApi);
 // Stock movements are dated when they are written, so the scenarios run on today's date.
 const TODAY = todayJakarta();
 const YEAR = Number(TODAY.slice(0, 4));
-const YEAR_START = `${YEAR}-01-01`;
+const MONTH_START = `${TODAY.slice(0, 8)}01`;
 
-// The page sends 1 January of the chosen date's year as `from`; the sheet only reads `to`.
+// The page sends the first day of the chosen date's month as `from`; the sheet only reads `to`.
 const balanceSheet = async (business, asOf = TODAY) =>
-  (await business.owner.get(`/reports/balance-sheet?from=${asOf.slice(0, 4)}-01-01&to=${asOf}`))
-    .body;
+  (await business.owner.get(`/reports/balance-sheet?from=${asOf.slice(0, 8)}01&to=${asOf}`)).body;
 
 function rowAmount(report, label) {
   for (const section of report.sections) {
@@ -142,10 +141,10 @@ test('a clean business balances with no adjustment, line by line', async () => {
   assert.equal(report.is_empty, false);
 });
 
-test('cash matches the cash flow closing, and this year profit matches profit and loss', async () => {
+test('cash matches the cash flow closing, and this month profit matches profit and loss', async () => {
   const business = await cleanBusiness();
   const report = await balanceSheet(business);
-  const range = `from=${YEAR_START}&to=${TODAY}`;
+  const range = `from=${MONTH_START}&to=${TODAY}`;
   const flow = (await business.owner.get(`/reports/cash-flow?${range}`)).body;
   const pl = (await business.owner.get(`/reports/profit-loss?${range}`)).body;
   assert.equal(report.totals.cash, flow.totals.closing);
@@ -192,21 +191,30 @@ test('a voided sale leaves no trace in cash, stock, or profit', async () => {
   assert.equal(report.totals.adjustment, 0);
 });
 
-test('last year profit moves into retained earnings on 1 January', async () => {
+test('each month closes like Zahir: earlier profit accumulates in retained earnings', async () => {
   const business = await newBusiness();
-  const sale = await paidSale(business, [{ description: 'Jasa', qty: 1, unit_price: 300_000 }], {
-    sale_date: `${YEAR - 1}-12-20`,
-  });
-  assert.equal(sale.status, 201, JSON.stringify(sale.body));
+  for (const [saleDate, price] of [
+    [`${YEAR - 1}-10-20`, 300_000],
+    [`${YEAR - 1}-11-20`, 200_000],
+  ]) {
+    const sale = await paidSale(business, [{ description: 'Jasa', qty: 1, unit_price: price }], {
+      sale_date: saleDate,
+    });
+    assert.equal(sale.status, 201, JSON.stringify(sale.body));
+  }
 
-  const yearEnd = await balanceSheet(business, `${YEAR - 1}-12-31`);
-  assert.equal(yearEnd.totals.current_year_profit, 300_000);
-  assert.equal(yearEnd.totals.retained_earnings, 0);
+  const october = await balanceSheet(business, `${YEAR - 1}-10-31`);
+  assert.equal(october.totals.retained_earnings, 0);
+  assert.equal(october.totals.current_year_profit, 300_000);
 
-  const newYear = await balanceSheet(business, YEAR_START);
-  assert.equal(newYear.totals.current_year_profit, 0);
-  assert.equal(newYear.totals.retained_earnings, 300_000);
-  assert.equal(newYear.totals.total_equity, yearEnd.totals.total_equity);
+  const november = await balanceSheet(business, `${YEAR - 1}-11-30`);
+  assert.equal(november.totals.retained_earnings, 300_000, 'October is closed');
+  assert.equal(november.totals.current_year_profit, 200_000, 'only November');
+
+  const december = await balanceSheet(business, `${YEAR - 1}-12-01`);
+  assert.equal(december.totals.retained_earnings, 500_000);
+  assert.equal(december.totals.current_year_profit, 0);
+  assert.equal(december.totals.total_equity, november.totals.total_equity);
 });
 
 test('financing categories map to loans or capital by their name', async () => {
@@ -329,7 +337,7 @@ test('an empty business is empty, and every format exports', async () => {
   assert.equal((await balanceSheet(business)).is_empty, true);
 
   const busy = await cleanBusiness();
-  const range = `from=${YEAR_START}&to=${TODAY}`;
+  const range = `from=${MONTH_START}&to=${TODAY}`;
   for (const format of ['csv', 'xlsx', 'pdf']) {
     const file = await busy.owner.get(`/reports/balance-sheet/export?${range}&format=${format}`);
     assert.equal(file.status, 200, format);

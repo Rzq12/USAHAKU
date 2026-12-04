@@ -51,12 +51,12 @@ function sheetTexts(sheet) {
 
 test('the Excel package holds the four statements, and they agree with each other', async () => {
   const business = await businessWithActivity();
-  const file = await exportPackage(business, `from=${YEAR_START}&to=${TODAY}&format=xlsx`);
+  const file = await exportPackage(business, `from=${MONTH_START}&to=${TODAY}&format=xlsx`);
   assert.equal(file.status, 200);
   assert.ok(
     file.headers
       .get('content-disposition')
-      .includes(`laporan-keuangan_${YEAR_START}_${TODAY}.xlsx`),
+      .includes(`laporan-keuangan_${MONTH_START}_${TODAY}.xlsx`),
   );
 
   const workbook = new ExcelJS.Workbook();
@@ -74,7 +74,7 @@ test('the Excel package holds the four statements, and they agree with each othe
   // Closing capital on the equity statement is total equity on the balance sheet.
   assert.equal(sheetAmount(equity, 'Modal Akhir'), sheetAmount(balance, 'Total Modal'));
 
-  // Cash on the balance sheet equals the cash flow closing; this year profit equals net profit.
+  // Cash on the balance sheet equals the cash flow closing; this month profit equals net profit.
   assert.equal(sheetAmount(balance, 'Total Kas dan Bank'), 1_015_000);
   assert.equal(sheetAmount(cash, 'Saldo akhir kas dan bank'), 1_015_000);
   assert.equal(sheetAmount(balance, 'Laba Tahun Berjalan'), 3_000);
@@ -82,10 +82,10 @@ test('the Excel package holds the four statements, and they agree with each othe
   assert.ok(!sheetTexts(balance).some((text) => text.startsWith('Periode laporan ini')));
 });
 
-test('a range not starting on 1 January explains why the two profits differ', async () => {
+test('a range not starting on the first of the month explains why the two profits differ', async () => {
   const business = await businessWithActivity();
   if (MONTH_START === YEAR_START) return;
-  const file = await exportPackage(business, `from=${MONTH_START}&to=${TODAY}&format=xlsx`);
+  const file = await exportPackage(business, `from=${YEAR_START}&to=${TODAY}&format=xlsx`);
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(file.body);
   const note = sheetTexts(workbook.getWorksheet('Neraca')).find((text) =>
