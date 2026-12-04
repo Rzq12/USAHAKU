@@ -109,4 +109,6 @@ export const SOURCE_TYPES = {
   recurring: 'Transaksi berulang',
   import: 'Hasil impor',
   restock: 'Stok masuk',
+  asset: 'Pembelian harta',
+  asset_sale: 'Penjualan harta',
 };

@@ -44,6 +44,8 @@ function deleteMessage(transaction) {
   }
   if (transaction.source_type === 'asset')
     return `${base} Hartanya ikut dihapus dari daftar harta.`;
+  if (transaction.source_type === 'asset_sale')
+    return `${base} Hartanya tetap dilepas, tapi tanpa harga jual: sisa nilai bukunya jadi kerugian.`;
   return base;
 }
 

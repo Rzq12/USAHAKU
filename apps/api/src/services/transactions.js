@@ -19,6 +19,8 @@ const SYSTEM_SOURCE =
 const NO_DELETE_SOURCE =
   'Transaksi ini dibuat dari pembayaran piutang atau hutang. Tidak bisa dihapus.';
 const ASSET_EXCLUDED = 'Pembelian harta tidak bisa dikecualikan dari laporan.';
+const ASSET_SALE_LOCKED =
+  'Transaksi ini dibuat dari penjualan harta. Ubah nominal, akun, tanggal, atau kategorinya dari halaman Harta.';
 const FIXED_CATEGORY = 'Kategori transaksi otomatis ini tidak bisa diubah.';
 const NO_CONTACT = 'Kontak tidak bisa dipilih lagi.';
 /* Sales and stock purchases drive profit; their category decides how profit is counted. */
@@ -165,6 +167,12 @@ export async function updateTransaction(actor, transactionId, body) {
     checkContact(next.contact_id, before);
     if (before.source_type === 'manual') {
       await validateLinks(client, actor.business_id, next, before);
+    } else if (before.source_type === 'asset_sale') {
+      // The disposal on the asset is the record; only the note and tags change here.
+      const changed = ['amount', 'account_id', 'category_id', 'occurred_on', 'is_excluded'].some(
+        (field) => next[field] !== before[field],
+      );
+      if (changed) throw unprocessable(ASSET_SALE_LOCKED, 'SYSTEM_TRANSACTION');
     } else if (before.source_type === 'asset') {
       // The asset is the record: the edit goes through it, with the register's own checks.
       if (next.is_excluded !== before.is_excluded) {

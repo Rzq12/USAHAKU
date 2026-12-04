@@ -10,6 +10,7 @@ import {
   accumulatedAmortization,
   amortizationBetween,
   bookValue,
+  disposalResult,
   monthlyShare,
 } from '../lib/amortization.js';
 import { addDays, todayJakarta } from '../lib/dates.js';
@@ -36,6 +37,7 @@ function withSchedule(asset, asOf, openingDate) {
     accumulated: accumulatedAmortization(asset, asOf, openingDate),
     book_value: bookValue(asset, asOf, openingDate),
     month_amortization: amortizationBetween(asset, month.from, month.to, openingDate),
+    disposal: asset.disposed_on ? disposalResult(asset, openingDate) : null,
   };
 }
 
@@ -165,6 +167,15 @@ export async function updateAssetWith(client, actor, assetId, input) {
   if (!before) throw notFound('Harta tidak ditemukan.');
   const business = await getBusiness(client, actor.business_id);
   assertPaymentFits(business, body);
+  if (before.disposed_on && body.kind !== 'fixed') {
+    throw fieldError('kind', 'Harta yang sudah dilepas tetap berjenis harta tetap.');
+  }
+  if (before.disposed_on && body.acquired_on > before.disposed_on) {
+    throw fieldError(
+      'acquired_on',
+      `Tanggal perolehan tidak boleh setelah tanggal pelepasan (${before.disposed_on}).`,
+    );
+  }
   if (body.expense_category_id !== before.expense_category_id) {
     await requireAmortizationCategory(client, actor.business_id, body.expense_category_id);
   }
@@ -212,6 +223,7 @@ export async function deleteAssetWith(client, actor, assetId) {
   const asset = await assets.getAsset(client, actor.business_id, assetId);
   if (!asset) throw notFound('Harta tidak ditemukan.');
   await transactions.softDeleteBySource(client, actor.business_id, 'asset', assetId);
+  await transactions.softDeleteBySource(client, actor.business_id, 'asset_sale', assetId);
   await assets.deleteAsset(client, actor.business_id, assetId);
   await writeAudit(client, {
     businessId: actor.business_id,
@@ -220,6 +232,115 @@ export async function deleteAssetWith(client, actor, assetId) {
     entityType: 'asset',
     entityId: assetId,
     detail: { name: asset.name },
+  });
+}
+
+async function requireSaleCategory(client, businessId, categoryId) {
+  const category = await getCategory(client, businessId, categoryId);
+  if (
+    !category ||
+    category.is_archived ||
+    category.type !== 'income' ||
+    category.cash_activity !== 'investing'
+  ) {
+    throw fieldError(
+      'sale_category_id',
+      'Pilih kategori pemasukan investasi yang aktif, misalnya Penjualan Aset.',
+    );
+  }
+}
+
+/* The sale of a disposed asset follows the disposal: created, updated, or removed. */
+async function syncSale(client, actor, asset, body) {
+  const existing = asset.sale_transaction_id ?? null;
+  if (body.sale_amount === 0) {
+    if (existing) await transactions.softDeleteTransaction(client, actor.business_id, existing);
+    return;
+  }
+  if (!body.sale_account_id) throw fieldError('sale_account_id', 'Pilih akun penerima.');
+  if (!body.sale_category_id) throw fieldError('sale_category_id', 'Pilih kategori pemasukan.');
+  if (body.sale_account_id !== asset.sale_account_id) {
+    await requireActiveAccount(client, actor.business_id, body.sale_account_id, 'sale_account_id');
+  }
+  if (body.sale_category_id !== asset.sale_category_id) {
+    await requireSaleCategory(client, actor.business_id, body.sale_category_id);
+  }
+  const sale = {
+    type: 'income',
+    amount: body.sale_amount,
+    account_id: body.sale_account_id,
+    transfer_account_id: null,
+    category_id: body.sale_category_id,
+    contact_id: null,
+    occurred_on: body.disposed_on,
+    note: `Penjualan ${asset.name}`,
+    is_excluded: false,
+  };
+  if (existing) {
+    await transactions.updateTransaction(client, actor.business_id, existing, sale);
+  } else {
+    await transactions.insertTransaction(client, {
+      ...sale,
+      businessId: actor.business_id,
+      source_type: 'asset_sale',
+      source_id: asset.id,
+      created_by: actor.id,
+    });
+  }
+}
+
+/*
+ * A fixed asset leaves the business (broken, lost, sold) on disposed_on. Depreciation stops,
+ * the asset leaves the balance sheet, and its remaining book value less the sale price is a
+ * loss of that month. Setting it again moves the date or changes the sale.
+ */
+export async function disposeAsset(actor, assetId, body) {
+  return withTx(async (client) => {
+    const asset = await assets.getAsset(client, actor.business_id, assetId);
+    if (!asset) throw notFound('Harta tidak ditemukan.');
+    if (asset.kind !== 'fixed') {
+      throw fieldError('disposed_on', 'Hanya harta tetap yang bisa dihentikan pemakaiannya.');
+    }
+    if (body.disposed_on < asset.acquired_on) {
+      throw fieldError('disposed_on', 'Tanggal pelepasan tidak boleh sebelum tanggal perolehan.');
+    }
+    const business = await getBusiness(client, actor.business_id);
+    if (business.opening_date && body.disposed_on < business.opening_date) {
+      throw fieldError('disposed_on', 'Tanggal pelepasan tidak boleh sebelum tanggal saldo awal.');
+    }
+    await assets.setDisposal(client, actor.business_id, assetId, body.disposed_on);
+    await syncSale(client, actor, asset, body);
+    await writeAudit(client, {
+      businessId: actor.business_id,
+      userId: actor.id,
+      action: 'update',
+      entityType: 'asset',
+      entityId: assetId,
+      detail: { disposed_on: body.disposed_on, sale_amount: body.sale_amount },
+    });
+    const after = await assets.getAsset(client, actor.business_id, assetId);
+    return withSchedule(after, todayJakarta(), business.opening_date);
+  });
+}
+
+/** Puts a disposed asset back in use, and removes the sale with it. */
+export async function cancelDisposal(actor, assetId) {
+  return withTx(async (client) => {
+    const asset = await assets.getAsset(client, actor.business_id, assetId);
+    if (!asset) throw notFound('Harta tidak ditemukan.');
+    await assets.setDisposal(client, actor.business_id, assetId, null);
+    await transactions.softDeleteBySource(client, actor.business_id, 'asset_sale', assetId);
+    await writeAudit(client, {
+      businessId: actor.business_id,
+      userId: actor.id,
+      action: 'update',
+      entityType: 'asset',
+      entityId: assetId,
+      detail: { disposed_on: null },
+    });
+    const business = await getBusiness(client, actor.business_id);
+    const after = await assets.getAsset(client, actor.business_id, assetId);
+    return withSchedule(after, todayJakarta(), business.opening_date);
   });
 }
 

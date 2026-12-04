@@ -24,6 +24,8 @@ const SOURCE_NOTES = {
   sale: 'Dibuat dari penjualan. Perubahan nominal, tanggal, dan akun ikut mengubah penjualannya.',
   restock: 'Dibuat dari stok masuk. Jumlah stok tidak ikut berubah.',
   asset: 'Pembelian harta. Perubahan nominal, tanggal, akun, dan kategori ikut mengubah hartanya.',
+  asset_sale:
+    'Dibuat dari penjualan harta. Nominal, akun, tanggal, dan kategorinya diubah dari halaman Harta.',
   receivable_payment: 'Dibuat dari pembayaran piutang. Nominal, akun, dan tanggalnya tetap.',
   payable_payment: 'Dibuat dari pembayaran hutang. Nominal, akun, dan tanggalnya tetap.',
 };
@@ -86,12 +88,15 @@ export function TransactionDrawer({ open, onClose, initialType = 'expense', tran
   const [suggestion, setSuggestion] = useState(null);
   const categoryTouched = useRef(false);
   const isEdit = Boolean(transaction);
-  // Old debt payments keep their amount, account, and date; other automatic records follow edits.
+  // Old debt payments and asset sales keep their amount, account, and date; other automatic
+  // records follow edits.
   const isSystem =
-    isEdit && ['receivable_payment', 'payable_payment'].includes(transaction.source_type);
+    isEdit &&
+    ['receivable_payment', 'payable_payment', 'asset_sale'].includes(transaction.source_type);
   const sourceNote = isEdit ? SOURCE_NOTES[transaction.source_type] : null;
   // Sales and stock purchases drive profit; the API refuses a new category for them.
-  const categoryLocked = isEdit && ['sale', 'restock'].includes(transaction.source_type);
+  const categoryLocked =
+    isEdit && ['sale', 'restock', 'asset_sale'].includes(transaction.source_type);
 
   useEffect(() => {
     if (!open) return;
@@ -327,7 +332,7 @@ export function TransactionDrawer({ open, onClose, initialType = 'expense', tran
           />
           {pendingUpload && <FormError message={PHOTO_FAILED} />}
         </div>
-        {isEdit && (
+        {isEdit && !['asset', 'asset_sale'].includes(transaction.source_type) && (
           <CheckField
             label="Kecualikan dari laporan"
             hint="Tetap tampil di daftar dan tetap memengaruhi saldo."

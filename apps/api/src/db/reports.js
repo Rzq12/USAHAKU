@@ -3,8 +3,9 @@
  * Transfers and debt payments never reach profit and loss (BR-002, BR-008).
  * Investing and financing categories (capital, loans, equipment) are cash movements too:
  * they appear in cash flow but never in profit and loss or tax turnover. Asset purchases
- * (source_type 'asset') are in cash flow only: the asset register carries their cost and
- * depreciation into the balance sheet and profit and loss.
+ * (source_type 'asset') and sales of disposed assets ('asset_sale') are in cash flow only: the
+ * asset register carries their cost, depreciation and disposal into the balance sheet and
+ * profit and loss.
  */
 
 const EXPENSE_LINES = `
@@ -178,15 +179,16 @@ export async function balanceSheetFigures(q, businessId, asOf) {
       [businessId, asOf],
     ),
     // Investing and financing amounts. A payable bill counts when issued; paying it later
-    // only settles the debt, so payable payments are left out here. So are asset purchases:
-    // the register carries those.
+    // only settles the debt, so payable payments are left out here. So are asset purchases
+    // and sales: the register carries those.
     q.query(
       `SELECT c.cash_activity AS activity, c.type, c.name, SUM(x.amount) AS amount
        FROM (
          SELECT t.category_id, t.amount
          FROM transactions t
          WHERE t.business_id = $1 AND t.type IN ('income', 'expense') AND t.deleted_at IS NULL
-           AND NOT t.is_excluded AND t.source_type NOT IN ('payable_payment', 'asset')
+           AND NOT t.is_excluded
+           AND t.source_type NOT IN ('payable_payment', 'asset', 'asset_sale')
            AND t.occurred_on <= $2
          UNION ALL
          SELECT d.category_id, d.amount
